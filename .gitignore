@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.log
+pos.json
+services.json
+.venv/
+.vscode/
+.idea/
+.claude/
+LAUNCH_POSTS.md
+Thumbs.db
+.DS_Store
