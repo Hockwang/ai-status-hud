@@ -3,14 +3,20 @@ import os
 import queue
 import sys
 import threading
+import time
 import traceback
 import tkinter as tk
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from urllib.parse import urlparse
+
+__version__ = "0.2.0"
 
 POLL_MS = 60_000
 TIMEOUT = 10
+RETRY_ON_FAIL = True
+RETRY_DELAY = 2.0
 
 TRANSPARENT = "#010203"
 BG         = TRANSPARENT
@@ -64,7 +70,7 @@ def _install_stderr_log():
     try:
         os.makedirs(APP_DIR, exist_ok=True)
         f = open(STDERR_LOG, "a", encoding="utf-8", buffering=1)
-        f.write(f"\n=== start {datetime.now().isoformat(timespec='seconds')} ===\n")
+        f.write(f"\n=== start {datetime.now().isoformat(timespec='seconds')} v{__version__} ===\n")
         sys.stderr = f
         sys.stdout = f
     except Exception:
@@ -81,25 +87,45 @@ def log_exc(where):
         pass
 
 
+def _is_safe_url(url):
+    """Only allow http(s). Prevents file:// / javascript: / data: in user config."""
+    try:
+        scheme = urlparse(url).scheme.lower()
+        return scheme in ("http", "https")
+    except Exception:
+        return False
+
+
 def load_services():
     try:
         os.makedirs(APP_DIR, exist_ok=True)
         if not os.path.exists(SERVICES_FILE):
             with open(SERVICES_FILE, "w", encoding="utf-8") as f:
                 json.dump(DEFAULT_SERVICES, f, indent=2)
-            return list(DEFAULT_SERVICES)
+            return [dict(s) for s in DEFAULT_SERVICES]
         with open(SERVICES_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
         cleaned = []
+        seen_labels = set()
         for item in data:
             label = str(item.get("label", "")).strip()
             url = str(item.get("url", "")).strip()
-            if label and url:
-                cleaned.append({"label": label, "url": url})
-        return cleaned or list(DEFAULT_SERVICES)
+            if not label or not url:
+                continue
+            if not _is_safe_url(url):
+                continue
+            if label in seen_labels:
+                # Disambiguate duplicates so every row stays in sync.
+                i = 2
+                while f"{label}#{i}" in seen_labels:
+                    i += 1
+                label = f"{label}#{i}"
+            seen_labels.add(label)
+            cleaned.append({"label": label, "url": url})
+        return cleaned or [dict(s) for s in DEFAULT_SERVICES]
     except Exception:
         log_exc("load_services")
-        return list(DEFAULT_SERVICES)
+        return [dict(s) for s in DEFAULT_SERVICES]
 
 
 def load_pos():
@@ -122,7 +148,7 @@ def save_pos(x, y):
 
 def fetch_one(url):
     req = urllib.request.Request(
-        url, headers={"User-Agent": "AIStatusHUD/1.0"}
+        url, headers={"User-Agent": f"AIStatusHUD/{__version__}"}
     )
     with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
         data = json.loads(r.read().decode("utf-8"))
@@ -136,9 +162,24 @@ def fetch_one(url):
     return indicator, bad
 
 
+def fetch_with_retry(url):
+    try:
+        return fetch_one(url)
+    except Exception:
+        if not RETRY_ON_FAIL:
+            raise
+        time.sleep(RETRY_DELAY)
+        return fetch_one(url)
+
+
 class HUD:
     def __init__(self, services):
         self.services = services
+        self._alive = True
+        self._dx = 0
+        self._dy = 0
+        self._pending = {svc["label"]: False for svc in services}
+        self._pending_lock = threading.Lock()
 
         self.root = tk.Tk()
         self.root.overrideredirect(True)
@@ -192,11 +233,14 @@ class HUD:
         self.menu = tk.Menu(self.root, tearoff=0)
         self.menu.add_command(label="Refresh now", command=self.trigger_poll)
         self.menu.add_command(label="Edit services…", command=self._edit_services)
+        self.menu.add_command(label="Reload services", command=self._reload_services)
         self.menu.add_separator()
+        self.menu.add_command(label=f"About (v{__version__})", state="disabled")
         self.menu.add_command(label="Exit", command=self.quit)
 
         self.root.update_idletasks()
-        w = self.frame.winfo_reqwidth() + self.pad_x * 2 + 20
+        # Measure actual packed content rather than guess + magic buffer.
+        w = self.frame.winfo_reqwidth() + self.pad_x * 2
 
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
@@ -211,7 +255,10 @@ class HUD:
         self.root.report_callback_exception = lambda *a: log_exc("tk callback")
 
         self._queue = queue.Queue()
-        self._executor = ThreadPoolExecutor(max_workers=max(2, len(services)))
+        self._executor = ThreadPoolExecutor(
+            max_workers=max(2, len(services)),
+            thread_name_prefix="hud-fetch",
+        )
         self._drain_queue()
         self._keep_on_top()
         self.trigger_poll()
@@ -244,12 +291,34 @@ class HUD:
         except Exception:
             log_exc("edit_services")
 
+    def _reload_services(self):
+        """Hot-reload: restart the app in place so the new services.json takes effect."""
+        try:
+            save_pos(self.root.winfo_x(), self.root.winfo_y())
+        except Exception:
+            pass
+        try:
+            self._alive = False
+            self._executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+        os.execl(sys.executable, sys.executable, *sys.argv)
+
     def _keep_on_top(self):
+        if not self._alive:
+            return
         try:
             self.root.attributes("-topmost", True)
         except Exception:
             pass
-        self.root.after(3000, self._keep_on_top)
+        try:
+            self.root.after(3000, self._keep_on_top)
+        except Exception:
+            pass
 
     def _apply_one(self, label, indicator):
         item = self.items.get(label)
@@ -261,19 +330,41 @@ class HUD:
         item["status"].configure(text=short, fg=FG)
 
     def trigger_poll(self):
+        if not self._alive:
+            return
         for svc in self.services:
-            self._executor.submit(self._fetch_task, svc["label"], svc["url"])
-        self.root.after(POLL_MS, self.trigger_poll)
+            label = svc["label"]
+            with self._pending_lock:
+                if self._pending.get(label):
+                    # Previous fetch still in flight — don't pile on.
+                    continue
+                self._pending[label] = True
+            try:
+                self._executor.submit(self._fetch_task, label, svc["url"])
+            except RuntimeError:
+                # Executor was shut down (quit race). Reset flag and give up.
+                with self._pending_lock:
+                    self._pending[label] = False
+        try:
+            self.root.after(POLL_MS, self.trigger_poll)
+        except Exception:
+            pass
 
     def _fetch_task(self, label, url):
         try:
-            indicator, _bad = fetch_one(url)
+            indicator, _bad = fetch_with_retry(url)
         except Exception:
             log_exc(f"fetch {label}")
             indicator = "offline"
-        self._queue.put((label, indicator))
+        finally:
+            with self._pending_lock:
+                self._pending[label] = False
+        if self._alive:
+            self._queue.put((label, indicator))
 
     def _drain_queue(self):
+        if not self._alive:
+            return
         try:
             while True:
                 label, indicator = self._queue.get_nowait()
@@ -285,9 +376,13 @@ class HUD:
             pass
         except Exception:
             log_exc("drain")
-        self.root.after(200, self._drain_queue)
+        try:
+            self.root.after(200, self._drain_queue)
+        except Exception:
+            pass
 
     def quit(self):
+        self._alive = False
         try:
             save_pos(self.root.winfo_x(), self.root.winfo_y())
         except Exception:
@@ -296,7 +391,10 @@ class HUD:
             self._executor.shutdown(wait=False, cancel_futures=True)
         except Exception:
             pass
-        self.root.destroy()
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
 
     def run(self):
         self.root.mainloop()
